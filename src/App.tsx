@@ -17,6 +17,7 @@ import {
   Clock,
   AlertTriangle,
   Plus,
+  Minus,
   Trash2,
   Edit3,
   Sparkles,
@@ -292,6 +293,124 @@ function parseCsvRow(line: string): string[] {
   }
   result.push(current.trim());
   return result;
+}
+
+interface SupplyRuleControlProps {
+  label: string;
+  labelColorClass: string;
+  icon: React.ReactNode;
+  value: number;
+  onChange: (nextPct: number) => void;
+}
+
+function SupplyRuleControl({ label, labelColorClass, icon, value, onChange }: SupplyRuleControlProps) {
+  const safeVal = Math.max(0, Math.min(100, Math.round(Number.isFinite(value) ? value : 0)));
+  const [inputText, setInputText] = useState<string>(String(safeVal));
+
+  useEffect(() => {
+    setInputText(String(safeVal));
+  }, [safeVal]);
+
+  const commitPercentage = (raw: number) => {
+    const clamped = Math.max(0, Math.min(100, Math.round(Number.isFinite(raw) ? raw : 0)));
+    setInputText(String(clamped));
+    onChange(clamped);
+  };
+
+  return (
+    <div className="bg-slate-950/90 border border-white/10 p-4 rounded-2xl space-y-3">
+      <div className="flex justify-between items-center text-xs gap-2">
+        <span className={`font-bold flex items-center gap-1.5 ${labelColorClass}`}>
+          {icon} {label}
+        </span>
+        <span className="font-mono text-slate-300 tabular-nums">
+          Inquilino: <strong className="text-indigo-400">{safeVal}%</strong> | Prop: {100 - safeVal}%
+        </span>
+      </div>
+
+      {/* Control libre: botones -/+ 1%, barra deslizante e input numérico directo */}
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          onClick={() => commitPercentage(safeVal - 1)}
+          disabled={safeVal <= 0}
+          title={`Bajar ${label} un 1%`}
+          aria-label={`Bajar porcentaje de ${label}`}
+          className="w-8 h-8 rounded-lg bg-white/5 hover:bg-white/15 disabled:opacity-35 disabled:cursor-not-allowed text-slate-200 flex items-center justify-center transition-colors shrink-0 border border-white/10"
+        >
+          <Minus className="w-3.5 h-3.5" />
+        </button>
+
+        <input
+          type="range"
+          min={0}
+          max={100}
+          step={1}
+          value={safeVal}
+          onChange={(e) => commitPercentage(Number(e.target.value))}
+          aria-label={`Porcentaje de ${label} para inquilino`}
+          className="flex-1 accent-indigo-500 cursor-pointer h-1.5 bg-slate-800 rounded-lg"
+        />
+
+        <button
+          type="button"
+          onClick={() => commitPercentage(safeVal + 1)}
+          disabled={safeVal >= 100}
+          title={`Subir ${label} un 1%`}
+          aria-label={`Subir porcentaje de ${label}`}
+          className="w-8 h-8 rounded-lg bg-white/5 hover:bg-white/15 disabled:opacity-35 disabled:cursor-not-allowed text-slate-200 flex items-center justify-center transition-colors shrink-0 border border-white/10"
+        >
+          <Plus className="w-3.5 h-3.5" />
+        </button>
+
+        <div className="flex items-center bg-slate-900 border border-white/15 focus-within:border-indigo-500 rounded-lg px-2 py-1 w-16 shrink-0">
+          <input
+            type="number"
+            min={0}
+            max={100}
+            step={1}
+            value={inputText}
+            onFocus={(e) => e.currentTarget.select()}
+            onChange={(e) => {
+              const rawStr = e.target.value;
+              setInputText(rawStr);
+              if (rawStr.trim() === '') return;
+              const num = Number(rawStr);
+              if (Number.isFinite(num)) {
+                const clamped = Math.max(0, Math.min(100, Math.round(num)));
+                onChange(clamped);
+              }
+            }}
+            onBlur={() => {
+              const num = Number(inputText);
+              commitPercentage(inputText.trim() === '' || !Number.isFinite(num) ? safeVal : num);
+            }}
+            aria-label={`Introducir porcentaje manual de ${label}`}
+            className="w-full bg-transparent text-right text-xs font-mono font-bold text-white outline-none tabular-nums [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+          />
+          <span className="text-xs font-mono text-slate-400 ml-0.5 select-none">%</span>
+        </div>
+      </div>
+
+      {/* Atajos rápidos */}
+      <div className="flex items-center gap-1.5">
+        {[0, 25, 50, 75, 100].map((pct) => (
+          <button
+            key={pct}
+            type="button"
+            onClick={() => commitPercentage(pct)}
+            className={`flex-1 py-1 rounded-lg text-[11px] font-bold transition-all ${
+              safeVal === pct
+                ? 'bg-indigo-600 text-white shadow'
+                : 'bg-white/5 text-slate-400 hover:bg-white/10 hover:text-slate-200'
+            }`}
+          >
+            {pct}%
+          </button>
+        ))}
+      </div>
+    </div>
+  );
 }
 
 export default function App() {
@@ -857,7 +976,7 @@ export default function App() {
           description: `Agua ${w.company} (${w.periodRange || w.invoiceNumber})`,
           amount: w.totalAmount,
           period: w.periodRange,
-          detail: `Factura total: ${w.fullInvoiceTotal || (w.totalAmount / (supplyRules.water / 100)).toFixed(2)}€ (A cargo inquilino ${supplyRules.water}%)`
+          detail: `Factura total: ${(w.fullInvoiceTotal ?? (supplyRules.water > 0 ? w.totalAmount / (supplyRules.water / 100) : w.totalAmount)).toFixed(2)}€ (A cargo inquilino ${supplyRules.water}%)`
         });
       }
     });
@@ -872,7 +991,7 @@ export default function App() {
           description: `Luz ${e.company} (${e.periodRange || e.invoiceNumber})`,
           amount: e.totalAmount,
           period: e.periodRange,
-          detail: `Factura total: ${e.fullInvoiceTotal || (e.totalAmount / (supplyRules.electricity / 100)).toFixed(2)}€ (A cargo inquilino ${supplyRules.electricity}%)`
+          detail: `Factura total: ${(e.fullInvoiceTotal ?? (supplyRules.electricity > 0 ? e.totalAmount / (supplyRules.electricity / 100) : e.totalAmount)).toFixed(2)}€ (A cargo inquilino ${supplyRules.electricity}%)`
         });
       }
     });
@@ -2561,89 +2680,34 @@ Devuelve ÚNICAMENTE un bloque JSON válido (sin texto adicional fuera del JSON)
                 </div>
 
                 <div className="space-y-4">
-                  {/* Luz */}
-                  <div className="bg-slate-950/90 border border-white/10 p-4 rounded-2xl space-y-2">
-                    <div className="flex justify-between items-center text-xs">
-                      <span className="font-bold text-amber-300 flex items-center gap-1.5"><Zap className="w-3.5 h-3.5" /> Luz</span>
-                      <span className="font-mono text-slate-300">Inquilino: <strong className="text-indigo-400">{supplyRules.electricity}%</strong> | Prop: {100 - supplyRules.electricity}%</span>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      {[0, 25, 50, 75, 100].map(pct => (
-                        <button
-                          key={pct}
-                          onClick={() => setSupplyRules({ ...supplyRules, electricity: pct })}
-                          className={`flex-1 py-1 rounded-lg text-xs font-bold transition-all ${
-                            supplyRules.electricity === pct ? 'bg-indigo-600 text-white shadow' : 'bg-white/5 text-slate-300 hover:bg-white/10'
-                          }`}
-                        >
-                          {pct}%
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  {/* Agua */}
-                  <div className="bg-slate-950/90 border border-white/10 p-4 rounded-2xl space-y-2">
-                    <div className="flex justify-between items-center text-xs">
-                      <span className="font-bold text-cyan-300 flex items-center gap-1.5"><Droplet className="w-3.5 h-3.5" /> Agua</span>
-                      <span className="font-mono text-slate-300">Inquilino: <strong className="text-indigo-400">{supplyRules.water}%</strong> | Prop: {100 - supplyRules.water}%</span>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      {[0, 25, 50, 75, 100].map(pct => (
-                        <button
-                          key={pct}
-                          onClick={() => setSupplyRules({ ...supplyRules, water: pct })}
-                          className={`flex-1 py-1 rounded-lg text-xs font-bold transition-all ${
-                            supplyRules.water === pct ? 'bg-indigo-600 text-white shadow' : 'bg-white/5 text-slate-300 hover:bg-white/10'
-                          }`}
-                        >
-                          {pct}%
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  {/* Gas */}
-                  <div className="bg-slate-950/90 border border-white/10 p-4 rounded-2xl space-y-2">
-                    <div className="flex justify-between items-center text-xs">
-                      <span className="font-bold text-rose-300 flex items-center gap-1.5"><Flame className="w-3.5 h-3.5" /> Gas</span>
-                      <span className="font-mono text-slate-300">Inquilino: <strong className="text-indigo-400">{supplyRules.gas}%</strong> | Prop: {100 - supplyRules.gas}%</span>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      {[0, 25, 50, 75, 100].map(pct => (
-                        <button
-                          key={pct}
-                          onClick={() => setSupplyRules({ ...supplyRules, gas: pct })}
-                          className={`flex-1 py-1 rounded-lg text-xs font-bold transition-all ${
-                            supplyRules.gas === pct ? 'bg-indigo-600 text-white shadow' : 'bg-white/5 text-slate-300 hover:bg-white/10'
-                          }`}
-                        >
-                          {pct}%
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  {/* Internet */}
-                  <div className="bg-slate-950/90 border border-white/10 p-4 rounded-2xl space-y-2">
-                    <div className="flex justify-between items-center text-xs">
-                      <span className="font-bold text-blue-300 flex items-center gap-1.5"><Globe className="w-3.5 h-3.5" /> Internet</span>
-                      <span className="font-mono text-slate-300">Inquilino: <strong className="text-indigo-400">{supplyRules.internet}%</strong> | Prop: {100 - supplyRules.internet}%</span>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      {[0, 25, 50, 75, 100].map(pct => (
-                        <button
-                          key={pct}
-                          onClick={() => setSupplyRules({ ...supplyRules, internet: pct })}
-                          className={`flex-1 py-1 rounded-lg text-xs font-bold transition-all ${
-                            supplyRules.internet === pct ? 'bg-indigo-600 text-white shadow' : 'bg-white/5 text-slate-300 hover:bg-white/10'
-                          }`}
-                        >
-                          {pct}%
-                        </button>
-                      ))}
-                    </div>
-                  </div>
+                  <SupplyRuleControl
+                    label="Luz"
+                    labelColorClass="text-amber-300"
+                    icon={<Zap className="w-3.5 h-3.5" />}
+                    value={supplyRules.electricity}
+                    onChange={(nextPct) => setSupplyRules((prev) => ({ ...prev, electricity: nextPct }))}
+                  />
+                  <SupplyRuleControl
+                    label="Agua"
+                    labelColorClass="text-cyan-300"
+                    icon={<Droplet className="w-3.5 h-3.5" />}
+                    value={supplyRules.water}
+                    onChange={(nextPct) => setSupplyRules((prev) => ({ ...prev, water: nextPct }))}
+                  />
+                  <SupplyRuleControl
+                    label="Gas"
+                    labelColorClass="text-rose-300"
+                    icon={<Flame className="w-3.5 h-3.5" />}
+                    value={supplyRules.gas}
+                    onChange={(nextPct) => setSupplyRules((prev) => ({ ...prev, gas: nextPct }))}
+                  />
+                  <SupplyRuleControl
+                    label="Internet"
+                    labelColorClass="text-blue-300"
+                    icon={<Globe className="w-3.5 h-3.5" />}
+                    value={supplyRules.internet}
+                    onChange={(nextPct) => setSupplyRules((prev) => ({ ...prev, internet: nextPct }))}
+                  />
                 </div>
               </div>
             </div>
