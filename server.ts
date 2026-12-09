@@ -882,9 +882,11 @@ async function startServer() {
   });
 
   // 2. Block dotfiles (.env, .git, .npmrc) & sensitive internal/backup paths
+  // Allow Vite's dev pre-bundled modules under /node_modules/.vite/ only in development mode.
   app.use((req, res, next) => {
     const reqPath = req.path || '/';
-    const isDotfile = /(^|\/)\.(?!well-known(\/|$))/i.test(reqPath);
+    const isAllowedViteDevAsset = !IS_PROD && /^\/node_modules\/\.vite\//i.test(reqPath);
+    const isDotfile = !isAllowedViteDevAsset && /(^|\/)\.(?!well-known(\/|$))/i.test(reqPath);
     const isSensitiveFile =
       /^\/(package\.json|package-lock\.json|bun\.lock|server\.ts|tsconfig\.json|vite\.config\.ts|metadata\.json)$/i.test(reqPath) ||
       /\.(env|git|npmrc|bak|old|orig|sql|sqlite|db|log|swp)$/i.test(reqPath) ||
@@ -912,8 +914,8 @@ async function startServer() {
 
     // CSP: keeps AI Studio preview iframe compatible while locking down objects, base URI, and frame ancestors.
     const csp = IS_PROD
-      ? "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self' https://aistudio.google.com https://*.google.com https://*.googleusercontent.com;"
-      : "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self' https://aistudio.google.com https://*.google.com https://*.googleusercontent.com;";
+      ? "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self' https://aistudio.google.com https://*.google.com https://*.googleusercontent.com https://*.usercontent.goog;"
+      : "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self' https://aistudio.google.com https://*.google.com https://*.googleusercontent.com https://*.usercontent.goog;";
     res.setHeader('Content-Security-Policy', csp);
 
     // Prevent indexing or proxy caching of sample bills in /assets/aistudio
