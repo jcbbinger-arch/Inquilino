@@ -39,6 +39,7 @@ import {
   Eye,
   Copy,
   Send,
+  ArrowLeft,
   ArrowRight,
   CreditCard,
   TrendingUp,
@@ -237,17 +238,9 @@ interface CustomHistoricalEntry {
 }
 
 // --- Security Helpers (Prototype Pollution, Safe Storage & CSV Sanitization) ---
-const MAX_CLIENT_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MB
 const MAX_JSON_BACKUP_BYTES = 5 * 1024 * 1024; // 5 MB
 const MAX_CSV_IMPORT_BYTES = 2 * 1024 * 1024; // 2 MB
 const MAX_CSV_ROWS = 2000;
-const ALLOWED_UPLOAD_TYPES = new Set([
-  'application/pdf',
-  'image/png',
-  'image/jpeg',
-  'image/jpg',
-  'image/webp',
-]);
 
 function safeJsonParse<T = unknown>(raw: string): T {
   return JSON.parse(raw, (key, value) => {
@@ -720,25 +713,22 @@ export default function App() {
     localStorage.setItem('inquilinopro_custom_history', JSON.stringify(customHistoricalEntries));
   }, [tenant, advances, rentRates, supplyRules, waterExpenses, electricityExpenses, otherExpenses, receipts, tenantAccumulatedBalance, customHistoricalEntries]);
 
-  // AI Modal State for PDF & Image OCR
-  const [isScanning, setIsScanning] = useState(false);
+  // AI Bridge Modal State (Puente de Digitalización IA: Luz & Agua)
   const [aiModalType, setAiModalType] = useState<'WATER' | 'ELECTRICITY' | null>(null);
   const [rawAiInput, setRawAiInput] = useState('');
-  const [uploadedPdfBase64, setUploadedPdfBase64] = useState<string | null>(null);
-  const [uploadedPdfInfo, setUploadedPdfInfo] = useState<{ name: string; size: number; type: string } | null>(null);
-  const [isDraggingPdf, setIsDraggingPdf] = useState(false);
+  const [promptCopied, setPromptCopied] = useState(false);
   const [scanModalFeedback, setScanModalFeedback] = useState<{
-    kind: 'duplicate' | 'error';
+    kind: 'duplicate' | 'error' | 'mismatch';
     title: string;
     message: string;
     existingExpense?: WaterExpense | ElectricityExpense;
+    detectedType?: 'WATER' | 'ELECTRICITY';
   } | null>(null);
 
   const openAiScanModal = (type: 'WATER' | 'ELECTRICITY') => {
     setScanModalFeedback(null);
     setRawAiInput('');
-    setUploadedPdfBase64(null);
-    setUploadedPdfInfo(null);
+    setPromptCopied(false);
     setAiModalType(type);
   };
 
@@ -1215,102 +1205,253 @@ export default function App() {
     }
   };
 
-  // Helper to load official PDFs directly into memory (supports both new reference bills and previously archived ones)
-  const handleLoadSamplePdf = async (type: 'ELECTRICITY' | 'WATER', variant: 'new' | 'archived' = 'new') => {
-    try {
-      setScanModalFeedback(null);
-      setIsScanning(true);
-      const samplePath =
-        type === 'ELECTRICITY'
-          ? variant === 'new'
-            ? '/assets/aistudio/Factura_8e6b1deb.pdf'
-            : '/assets/aistudio/factura_24_sep_-_24_oct_0000061093604335_78f75ad9.pdf'
-          : variant === 'new'
-            ? '/assets/aistudio/facturas__1__4a435069.pdf'
-            : '/assets/aistudio/facturas_b33a4307.pdf';
-      const sampleName =
-        type === 'ELECTRICITY'
-          ? variant === 'new'
-            ? 'Factura_Repsol_24Ago_24Sep_132_16.pdf'
-            : 'Factura_Repsol_24Sep_24Oct_103_33.pdf'
-          : variant === 'new'
-            ? 'Factura_EMUASA_2026_06_91_37.pdf'
-            : 'Factura_EMUASA_2026_05_83_57.pdf';
+  // --- Master Prompts for External AI (Gemini / ChatGPT / Claude) ---
+  const getExternalMasterPrompt = (type: 'ELECTRICITY' | 'WATER'): string => {
+    if (type === 'ELECTRICITY') {
+      return `Actúa como un Auditor Energético Senior experto en facturas de electricidad en España (Repsol, Iberdrola, Endesa, Naturgy, TotalEnergies, etc.).
+Voy a adjuntarte el PDF o imagen de una factura de LUZ. Extrae sus datos reales en formato JSON estricto.
 
-      const response = await fetch(samplePath);
-      if (!response.ok) throw new Error('No se pudo cargar el archivo PDF de prueba.');
-      const blob = await response.blob();
-      const reader = new FileReader();
-      reader.onloadend = () => {
-        const result = reader.result as string;
-        const base64 = result.includes(',') ? result.split(',')[1] : result;
-        setUploadedPdfBase64(base64);
-        setUploadedPdfInfo({
-          name: sampleName,
-          size: blob.size,
-          type: 'application/pdf',
-        });
-        setIsScanning(false);
-      };
-      reader.readAsDataURL(blob);
-    } catch (err: any) {
-      console.warn('Error loading sample pdf:', err);
-      setScanModalFeedback({
-        kind: 'error',
-        title: 'Error al cargar el PDF',
-        message: err?.message || 'No se pudo leer el archivo PDF seleccionado.',
-      });
-      setIsScanning(false);
+REGLAS OBLIGATORIAS:
+1. CERO INVENCIÓN: Usa únicamente datos reales visibles literalmente en la factura adjunta. No estimes ni inventes nada.
+2. Si un campo numérico no aparece en la factura, pon 0. Si un campo de texto no aparece, pon "".
+3. Si el documento NO es una factura de electricidad o es ilegible, responde únicamente: {"error": "Motivo exacto"}.
+4. Números siempre en formato numérico JSON estándar usando punto decimal (ej. 132.16, 0.10115), sin símbolo € ni comillas.
+5. Atención a los errores habituales:
+   - "contractNumber": es el Nº de contrato de comercialización (NO confundir con el Nº de contrato de acceso / ATR).
+   - "unitPrice": es el precio €/kWh de la energía en el desglose principal (Consumo / P1). NO cojas los precios de peajes de transporte de la página 3.
+   - "fixedTermCost": es el "Término fijo" / "Término de potencia" del desglose principal.
+   - "extraServicesCost" y "extraServicesName": detecta servicios no esenciales como "Tu Asistente 24h", "Servicio de urgencias", "Protección de pagos", "OK Luz", etc. Si no hay, pon 0 y "".
+   - "taxesCost": suma de Impuesto Eléctrico + IVA (o el bloque "Impuestos").
+
+Devuelve ÚNICAMENTE un bloque JSON válido (sin texto adicional fuera del JSON) con esta estructura exacta:
+\`\`\`json
+{
+  "utilityType": "ELECTRICITY",
+  "company": "<nombre de la comercializadora>",
+  "invoiceNumber": "<número exacto de factura>",
+  "contractNumber": "<número de contrato>",
+  "cups": "<código CUPS ES...>",
+  "chargeDate": "DD.MM.YYYY",
+  "periodStartDate": "YYYY-MM-DD",
+  "periodEndDate": "YYYY-MM-DD",
+  "periodRange": "DD/MM/YYYY - DD/MM/YYYY",
+  "billingDays": 0,
+  "totalAmount": 0,
+  "kwhConsumed": 0,
+  "unitPrice": 0,
+  "contractedPower": "<ej. 6,900 kW>",
+  "fixedTermCost": 0,
+  "energyCost": 0,
+  "extraServicesCost": 0,
+  "extraServicesName": "",
+  "meterRent": 0,
+  "bonoSocial": 0,
+  "taxesCost": 0,
+  "costPerDay": 0,
+  "hourlyTiers": {
+    "puntaKwh": 0,
+    "llanoKwh": 0,
+    "valleKwh": 0
+  },
+  "topGas": "No",
+  "alarm": {
+    "hasAlarm": false,
+    "reason": "",
+    "alerts": []
+  },
+  "notes": "<resumen breve real de la factura>"
+}
+\`\`\``;
     }
+
+    return `Actúa como un Auditor de Servicios Municipales experto en facturas de agua y saneamiento en España (EMUASA, Canal de Isabel II, Agbar, Aqualia, Hidraqua, etc.).
+Voy a adjuntarte el PDF o imagen de una factura de AGUA. Extrae sus datos reales en formato JSON estricto.
+
+REGLAS OBLIGATORIAS:
+1. CERO INVENCIÓN: Usa únicamente datos reales visibles literalmente en la factura adjunta. No estimes ni inventes nada.
+2. Si un campo numérico no aparece en la factura, pon 0. Si un campo de texto no aparece, pon "".
+3. Si el documento NO es una factura de agua o es ilegible, responde únicamente: {"error": "Motivo exacto"}.
+4. Números siempre en formato numérico JSON estándar usando punto decimal (ej. 91.37, 1.48), sin símbolo € ni comillas.
+5. Guía de campos clave:
+   - "invoiceNumber": Núm. de factura completo.
+   - "periodStartDate" / "periodEndDate": fechas de lectura anterior y lectura actual en formato YYYY-MM-DD.
+   - "totalAmount": importe completo de "TOTAL A PAGAR" en euros.
+   - "m3Consumed": "CONSUMO TOTAL" en m³.
+   - "contractedPower": calibre y número de contador (ej. "Contador 15mm (D15TA174976G)").
+   - "breakdown.waterService": importe de "CUOTA DE SERVICIO" dentro del bloque AGUA.
+   - "waterTiers": importes de cada tramo de consumo ("De 0 a 5 M3", "De 6 a 20 M3", "Más de 20 M3").
+   - "breakdown.waterConsumption": suma real de los tramos de consumo de agua.
+   - "breakdown.meterConservation": "CONSERVACIÓN DE CONTADOR".
+   - "breakdown.sewerage": suma de "ALCANTARILLADO" + "ALCANTARILLADO INFRAESTRUC.".
+   - "breakdown.wasteCollection" y "municipalTaxes.wasteTax": importe de "BASURA" / Tasa municipal.
+   - "breakdown.sanitationCanon": importe total de "CANON SANEAMIENTO" (fijo + variable ESAMUR).
+   - "breakdown.taxes": suma total de los importes de IVA.
+
+Devuelve ÚNICAMENTE un bloque JSON válido (sin texto adicional fuera del JSON) con esta estructura exacta:
+\`\`\`json
+{
+  "utilityType": "WATER",
+  "company": "<nombre de la suministradora>",
+  "invoiceNumber": "<número exacto de factura>",
+  "contractNumber": "<número de contrato o póliza>",
+  "chargeDate": "DD.MM.YYYY",
+  "periodStartDate": "YYYY-MM-DD",
+  "periodEndDate": "YYYY-MM-DD",
+  "periodRange": "DD/MM/YYYY - DD/MM/YYYY",
+  "billingDays": 0,
+  "totalAmount": 0,
+  "m3Consumed": 0,
+  "unitPrice": 0,
+  "costPerDay": 0,
+  "contractedPower": "<calibre y nº contador>",
+  "breakdown": {
+    "waterService": 0,
+    "waterConsumption": 0,
+    "meterConservation": 0,
+    "sewerage": 0,
+    "wasteCollection": 0,
+    "sanitationCanon": 0,
+    "taxes": 0
+  },
+  "waterTiers": {
+    "tier1_0_5m3": 0,
+    "tier2_6_20m3": 0,
+    "tier3_over20m3": 0
+  },
+  "municipalTaxes": {
+    "wasteTax": 0,
+    "sanitationFixed": 0,
+    "sanitationVariable": 0
+  },
+  "alarm": {
+    "hasAlarm": false,
+    "reason": "",
+    "alerts": []
+  },
+  "notes": "<resumen breve real de la factura>"
+}
+\`\`\``;
   };
 
-  const handleFileSelect = (file: File) => {
-    if (!file) return;
-    setScanModalFeedback(null);
+  // --- Helpers for Cleaning & Parsing External AI JSON Output ---
+  const parseFlexibleAmount = (val: unknown): number => {
+    if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
+    if (typeof val !== 'string') return 0;
+    const cleaned = val
+      .replace(/[€$\s]/g, '')
+      .replace(/kWh|m3|m³|EUR\/día|EUR/gi, '')
+      .trim();
+    if (!cleaned) return 0;
+    if (cleaned.includes(',') && cleaned.includes('.')) {
+      const lastComma = cleaned.lastIndexOf(',');
+      const lastDot = cleaned.lastIndexOf('.');
+      if (lastComma > lastDot) {
+        return parseFloat(cleaned.replace(/\./g, '').replace(',', '.')) || 0;
+      }
+      return parseFloat(cleaned.replace(/,/g, '')) || 0;
+    }
+    if (cleaned.includes(',')) {
+      return parseFloat(cleaned.replace(',', '.')) || 0;
+    }
+    const parsed = parseFloat(cleaned);
+    return Number.isFinite(parsed) ? parsed : 0;
+  };
 
-    if (file.size > MAX_CLIENT_UPLOAD_BYTES) {
-      setScanModalFeedback({
-        kind: 'error',
-        title: 'Archivo demasiado grande',
-        message: 'El archivo supera el límite máximo de seguridad de 10 MB.',
-      });
-      return;
+  const normalizeExternalDateToIso = (raw: unknown): string => {
+    if (typeof raw !== 'string') return '';
+    const trimmed = raw.trim();
+    if (!trimmed) return '';
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+    const dmy = trimmed.match(/^(\d{1,2})[/.-](\d{1,2})[/.-](\d{2,4})$/);
+    if (dmy) {
+      const d = dmy[1].padStart(2, '0');
+      const m = dmy[2].padStart(2, '0');
+      const y = dmy[3].length === 2 ? `20${dmy[3]}` : dmy[3];
+      return `${y}-${m}-${d}`;
+    }
+    return '';
+  };
+
+  const normalizeExternalDateToDot = (raw: unknown): string => {
+    if (typeof raw !== 'string') return '';
+    const trimmed = raw.trim();
+    if (!trimmed) return '';
+    const ymd = trimmed.match(/^(\d{4})[/.-](\d{1,2})[/.-](\d{1,2})$/);
+    if (ymd) {
+      return `${ymd[3].padStart(2, '0')}.${ymd[2].padStart(2, '0')}.${ymd[1]}`;
+    }
+    const dmy = trimmed.match(/^(\d{1,2})[/.-](\d{1,2})[/.-](\d{2,4})$/);
+    if (dmy) {
+      const y = dmy[3].length === 2 ? `20${dmy[3]}` : dmy[3];
+      return `${dmy[1].padStart(2, '0')}.${dmy[2].padStart(2, '0')}.${y}`;
+    }
+    return sanitizeImportedText(trimmed, 32);
+  };
+
+  const extractCleanJsonFromAiText = (rawText: string): Record<string, unknown> => {
+    let text = String(rawText || '').trim();
+    if (!text) throw new Error('Pega primero el resultado JSON generado por la IA.');
+
+    // Strip markdown fences and external AI citation markers
+    text = text
+      .replace(/```json/gi, '')
+      .replace(/```/g, '')
+      .replace(/【[^】]*】/g, '')
+      .replace(/\[cite:[^\]]*\]/gi, '')
+      .trim();
+
+    // Extract outermost balanced { ... } object (ignores conversational intro/outro)
+    const firstBrace = text.indexOf('{');
+    if (firstBrace === -1) {
+      throw new Error('No se encontró ningún objeto JSON válido ({ ... }) en el texto pegado.');
     }
 
-    const lowerName = file.name.toLowerCase();
-    const inferredMime =
-      file.type ||
-      (lowerName.endsWith('.pdf')
-        ? 'application/pdf'
-        : lowerName.endsWith('.png')
-          ? 'image/png'
-          : lowerName.endsWith('.webp')
-            ? 'image/webp'
-            : lowerName.endsWith('.jpg') || lowerName.endsWith('.jpeg')
-              ? 'image/jpeg'
-              : '');
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let endBrace = -1;
 
-    if (!ALLOWED_UPLOAD_TYPES.has(inferredMime.toLowerCase())) {
-      setScanModalFeedback({
-        kind: 'error',
-        title: 'Formato no permitido',
-        message: 'Solo se admiten facturas en PDF o imagen (PNG, JPG, WEBP).',
-      });
-      return;
+    for (let i = firstBrace; i < text.length; i++) {
+      const ch = text[i];
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (ch === '\\' && inString) {
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        inString = !inString;
+        continue;
+      }
+      if (!inString) {
+        if (ch === '{') depth++;
+        else if (ch === '}') {
+          depth--;
+          if (depth === 0) {
+            endBrace = i;
+            break;
+          }
+        }
+      }
     }
 
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = reader.result as string;
-      const base64 = result.includes(',') ? result.split(',')[1] : result;
-      setUploadedPdfBase64(base64);
-      setUploadedPdfInfo({
-        name: sanitizeImportedText(file.name, 120),
-        size: file.size,
-        type: inferredMime,
-      });
-    };
-    reader.readAsDataURL(file);
+    if (endBrace === -1) {
+      throw new Error('El JSON pegado parece incompleto (falta la llave de cierre "}"). Cópialo entero desde la IA.');
+    }
+
+    let jsonSlice = text.slice(firstBrace, endBrace + 1);
+    // Remove trailing footnotes after JSON values (e.g. "132.16 [1]") and trailing commas
+    jsonSlice = jsonSlice
+      .replace(/([0-9"truefalsenull}])\s*\[\d+(?:\s*,\s*\d+)*\]/g, '$1')
+      .replace(/,\s*([}\]])/g, '$1');
+
+    const parsed = safeJsonParse<unknown>(jsonSlice);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('La estructura pegada no es un objeto JSON válido.');
+    }
+    return parsed as Record<string, unknown>;
   };
 
   // Strict Duplicate Detector: compares normalized invoiceNumber OR exact billing period + full total
@@ -1344,48 +1485,96 @@ export default function App() {
     });
   };
 
-  // AI OCR & Strict PDF Parser with Duplicate Detection + Zero Invented Data
-  const handleScanBill = async (type: 'WATER' | 'ELECTRICITY') => {
-    if (!rawAiInput.trim() && !uploadedPdfBase64) {
-      setScanModalFeedback({
-        kind: 'error',
-        title: 'Falta el archivo PDF',
-        message: 'Por favor, arrastra o selecciona el PDF de la factura antes de procesarla.',
-      });
-      return;
-    }
+  // Import & Audit External AI JSON Result (with Duplicate Detection & Zero Invention)
+  const handleImportExternalBillJson = (overrideType?: 'WATER' | 'ELECTRICITY') => {
+    const targetType = overrideType || aiModalType;
+    if (!targetType) return;
 
     setScanModalFeedback(null);
-    setIsScanning(true);
     try {
-      const endpoint = type === 'WATER' ? '/api/ai/parse-water' : '/api/ai/parse-electricity';
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          text: rawAiInput,
-          fileBase64: uploadedPdfBase64,
-          mimeType: uploadedPdfInfo?.type || 'application/pdf',
-          fileName: uploadedPdfInfo?.name || (type === 'WATER' ? 'factura_agua.pdf' : 'factura_luz.pdf'),
-        }),
-      });
+      const data = extractCleanJsonFromAiText(rawAiInput);
 
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'No se pudo procesar la factura.');
-
-      const total = Number(data.totalAmount) || 0;
-      if (total <= 0) {
-        throw new Error('No se detectó un importe total válido en el PDF. No se inventan datos.');
+      if (typeof data.error === 'string' && data.error.trim()) {
+        throw new Error(sanitizeImportedText(data.error, 260));
       }
 
-      if (type === 'WATER') {
-        // 1. Check for duplicates BEFORE modifying database
+      // Detect utility type mismatch (e.g., pasted Water JSON while Electricity tab is active)
+      const rawUtil = String(data.utilityType || '').trim().toUpperCase();
+      const looksWater =
+        rawUtil === 'WATER' ||
+        rawUtil === 'AGUA' ||
+        (parseFlexibleAmount(data.m3Consumed) > 0 && parseFlexibleAmount(data.kwhConsumed) === 0) ||
+        Boolean(data.waterTiers || data.municipalTaxes);
+      const looksElec =
+        rawUtil === 'ELECTRICITY' ||
+        rawUtil === 'LUZ' ||
+        rawUtil === 'ELECTRICIDAD' ||
+        (parseFlexibleAmount(data.kwhConsumed) > 0 && parseFlexibleAmount(data.m3Consumed) === 0) ||
+        Boolean(data.cups || data.hourlyTiers);
+
+      if (!overrideType) {
+        if (targetType === 'ELECTRICITY' && looksWater && !looksElec) {
+          setScanModalFeedback({
+            kind: 'mismatch',
+            detectedType: 'WATER',
+            title: 'Este JSON corresponde a una factura de AGUA',
+            message: 'Actualmente estás en la pestaña "Factura de Luz", pero los datos pegados pertenecen a Agua. Puedes cambiar a Agua e importarla directamente.',
+          });
+          return;
+        }
+        if (targetType === 'WATER' && looksElec && !looksWater) {
+          setScanModalFeedback({
+            kind: 'mismatch',
+            detectedType: 'ELECTRICITY',
+            title: 'Este JSON corresponde a una factura de LUZ',
+            message: 'Actualmente estás en la pestaña "Factura de Agua", pero los datos pegados pertenecen a Luz. Puedes cambiar a Luz e importarla directamente.',
+          });
+          return;
+        }
+      }
+
+      const total = parseFlexibleAmount(data.totalAmount);
+      if (total <= 0 || total > 100_000) {
+        throw new Error('No se encontró un "totalAmount" positivo válido en el JSON pegado. Revisa la respuesta de la IA.');
+      }
+
+      const invoiceNumber = sanitizeImportedText(String(data.invoiceNumber || ''), 64) || 'S/N';
+      const contractNumber = data.contractNumber ? sanitizeImportedText(String(data.contractNumber), 64) : undefined;
+      const periodStartDate = normalizeExternalDateToIso(data.periodStartDate);
+      const periodEndDate = normalizeExternalDateToIso(data.periodEndDate);
+      let periodRange = data.periodRange ? sanitizeImportedText(String(data.periodRange), 80) : '';
+      if (!periodRange && periodStartDate && periodEndDate) {
+        const fmtSlash = (iso: string) => {
+          const [y, m, d] = iso.split('-');
+          return `${d}/${m}/${y}`;
+        };
+        periodRange = `${fmtSlash(periodStartDate)} - ${fmtSlash(periodEndDate)}`;
+      }
+      const chargeDate = normalizeExternalDateToDot(data.chargeDate) || new Date().toLocaleDateString('es-ES');
+      const receptionDate = normalizeExternalDateToIso(data.receptionDate) || periodEndDate || todayStr;
+
+      let billingDays = Math.round(parseFlexibleAmount(data.billingDays));
+      if (billingDays <= 0 && periodStartDate && periodEndDate) {
+        const diffMs = new Date(periodEndDate).getTime() - new Date(periodStartDate).getTime();
+        if (Number.isFinite(diffMs) && diffMs > 0) {
+          billingDays = Math.round(diffMs / (1000 * 60 * 60 * 24));
+        }
+      }
+
+      const alarmObj = (data.alarm && typeof data.alarm === 'object' && !Array.isArray(data.alarm))
+        ? (data.alarm as Record<string, unknown>)
+        : {};
+      const incomingAlerts = Array.isArray(alarmObj.alerts)
+        ? alarmObj.alerts.filter((a): a is string => typeof a === 'string' && a.trim().length > 0).map((a) => sanitizeImportedText(a, 240))
+        : [];
+
+      if (targetType === 'WATER') {
         const duplicateWater = findDuplicateInvoice(
           waterExpenses,
-          data.invoiceNumber,
-          data.periodRange,
-          data.periodStartDate,
-          data.periodEndDate,
+          invoiceNumber,
+          periodRange,
+          periodStartDate,
+          periodEndDate,
           total
         );
         if (duplicateWater) {
@@ -1396,26 +1585,36 @@ export default function App() {
             message: `Nº Factura: ${duplicateWater.invoiceNumber} • Periodo: ${duplicateWater.periodRange || duplicateWater.chargeDate} • Total: ${(duplicateWater.fullInvoiceTotal ?? duplicateWater.totalAmount).toFixed(2)} € • Estado: ${statusLabel}. No se ha duplicado en la base de datos.`,
             existingExpense: duplicateWater,
           });
-          setIsScanning(false);
           return;
         }
 
         const splitPct = supplyRules.water / 100;
         const tenantShare = Math.round(total * splitPct * 100) / 100;
-        const wasteTax = Number(data.breakdown?.wasteCollection ?? data.municipalTaxes?.wasteTax) || 0;
-        const canon =
-          Number(
-            data.breakdown?.sanitationCanon ??
-              ((Number(data.municipalTaxes?.sanitationFixed) || 0) + (Number(data.municipalTaxes?.sanitationVariable) || 0))
-          ) || 0;
-        const billingDays = Number(data.billingDays) || 0;
-        const m3Consumed = Number(data.m3Consumed) || 0;
-        const unitPrice = Number(data.unitPrice) || (m3Consumed > 0 ? Number((total / m3Consumed).toFixed(3)) : 0);
+        const breakdownObj = (data.breakdown && typeof data.breakdown === 'object' && !Array.isArray(data.breakdown))
+          ? (data.breakdown as Record<string, unknown>)
+          : {};
+        const tiersObj = (data.waterTiers && typeof data.waterTiers === 'object' && !Array.isArray(data.waterTiers))
+          ? (data.waterTiers as Record<string, unknown>)
+          : undefined;
+        const municipalObj = (data.municipalTaxes && typeof data.municipalTaxes === 'object' && !Array.isArray(data.municipalTaxes))
+          ? (data.municipalTaxes as Record<string, unknown>)
+          : undefined;
 
-        const alerts: string[] = [];
-        if (data.alarm?.alerts && Array.isArray(data.alarm.alerts)) {
-          alerts.push(...data.alarm.alerts);
-        }
+        const wasteTax = parseFlexibleAmount(breakdownObj.wasteCollection ?? municipalObj?.wasteTax);
+        const canon =
+          parseFlexibleAmount(breakdownObj.sanitationCanon) ||
+          (parseFlexibleAmount(municipalObj?.sanitationFixed) + parseFlexibleAmount(municipalObj?.sanitationVariable));
+        const m3Consumed = parseFlexibleAmount(data.m3Consumed);
+        const waterConsumption = parseFlexibleAmount(breakdownObj.waterConsumption);
+        const unitPrice =
+          parseFlexibleAmount(data.unitPrice) ||
+          (m3Consumed > 0 && waterConsumption > 0
+            ? Number((waterConsumption / m3Consumed).toFixed(3))
+            : m3Consumed > 0
+              ? Number((total / m3Consumed).toFixed(3))
+              : 0);
+
+        const alerts: string[] = [...incomingAlerts];
         if (total > 0 && wasteTax + canon > 0) {
           const taxPct = Math.round(((wasteTax + canon) / total) * 1000) / 10;
           if (taxPct >= 30 && !alerts.some((a) => a.includes('IMPACTO FISCAL'))) {
@@ -1425,9 +1624,8 @@ export default function App() {
           }
         }
 
-        // Compare m3 / unitPrice vs immediately preceding chronological water bill
         const prevWater = [...waterExpenses]
-          .filter((w) => !data.periodEndDate || !w.periodEndDate || w.periodEndDate < data.periodEndDate)
+          .filter((w) => !periodEndDate || !w.periodEndDate || w.periodEndDate < periodEndDate)
           .sort((a, b) => (b.periodEndDate || b.receptionDate).localeCompare(a.periodEndDate || a.receptionDate))[0];
 
         let priceDiffPct: number | undefined;
@@ -1445,40 +1643,52 @@ export default function App() {
         const newWater: WaterExpense = {
           id: 'w_' + Date.now(),
           utilityType: 'WATER',
-          company: data.company || 'Suministradora de Agua',
-          invoiceNumber: data.invoiceNumber || 'S/N',
-          contractNumber: data.contractNumber,
-          chargeDate: data.chargeDate || new Date().toLocaleDateString('es-ES'),
-          receptionDate: data.receptionDate || new Date().toISOString().split('T')[0],
-          periodStartDate: data.periodStartDate || '',
-          periodEndDate: data.periodEndDate || '',
-          periodRange: data.periodRange || '',
-          billingDays: billingDays,
-          costPerDay: Number(data.costPerDay) || (billingDays > 0 ? Number((total / billingDays).toFixed(3)) : 0),
+          company: sanitizeImportedText(String(data.company || 'Suministradora de Agua'), 80),
+          invoiceNumber,
+          contractNumber,
+          chargeDate,
+          receptionDate,
+          periodStartDate,
+          periodEndDate,
+          periodRange,
+          billingDays,
+          costPerDay: parseFlexibleAmount(data.costPerDay) || (billingDays > 0 ? Number((total / billingDays).toFixed(3)) : 0),
           totalAmount: tenantShare,
           fullInvoiceTotal: total,
           m3Consumed,
           unitPrice,
           prevUnitPrice,
           priceVariationPct: priceDiffPct,
-          contractedPower: data.contractedPower || '',
+          contractedPower: sanitizeImportedText(String(data.contractedPower || ''), 64),
           breakdown: {
-            waterService: Number(data.breakdown?.waterService) || 0,
-            waterConsumption: Number(data.breakdown?.waterConsumption) || 0,
-            meterConservation: Number(data.breakdown?.meterConservation) || 0,
-            sewerage: Number(data.breakdown?.sewerage) || 0,
+            waterService: parseFlexibleAmount(breakdownObj.waterService),
+            waterConsumption,
+            meterConservation: parseFlexibleAmount(breakdownObj.meterConservation),
+            sewerage: parseFlexibleAmount(breakdownObj.sewerage),
             wasteCollection: wasteTax,
             sanitationCanon: canon,
-            taxes: Number(data.breakdown?.taxes) || 0,
+            taxes: parseFlexibleAmount(breakdownObj.taxes),
           },
-          waterTiers: data.waterTiers,
-          municipalTaxes: data.municipalTaxes,
+          waterTiers: tiersObj
+            ? {
+                tier1_0_5m3: parseFlexibleAmount(tiersObj.tier1_0_5m3),
+                tier2_6_20m3: parseFlexibleAmount(tiersObj.tier2_6_20m3),
+                tier3_over20m3: parseFlexibleAmount(tiersObj.tier3_over20m3),
+              }
+            : undefined,
+          municipalTaxes: municipalObj
+            ? {
+                wasteTax: parseFlexibleAmount(municipalObj.wasteTax) || wasteTax,
+                sanitationFixed: parseFlexibleAmount(municipalObj.sanitationFixed),
+                sanitationVariable: parseFlexibleAmount(municipalObj.sanitationVariable),
+              }
+            : undefined,
           alarm: {
             hasAlarm: alerts.length > 0,
             reason: alerts[0] || '',
             alerts,
           },
-          notes: `${data.notes || 'Factura de agua revisada del PDF'} (Total: ${total.toFixed(2)}€, inquilino ${supplyRules.water}%)`,
+          notes: `${sanitizeImportedText(String(data.notes || 'Factura de agua importada vía Puente IA'), 180)} (Total: ${total.toFixed(2)}€, inquilino ${supplyRules.water}%)`,
           status: 'PENDING',
         };
 
@@ -1493,13 +1703,12 @@ export default function App() {
           alerts,
         });
       } else {
-        // 1. Check for duplicates BEFORE modifying database
         const duplicateElec = findDuplicateInvoice(
           electricityExpenses,
-          data.invoiceNumber,
-          data.periodRange,
-          data.periodStartDate,
-          data.periodEndDate,
+          invoiceNumber,
+          periodRange,
+          periodStartDate,
+          periodEndDate,
           total
         );
         if (duplicateElec) {
@@ -1510,27 +1719,20 @@ export default function App() {
             message: `Nº Factura: ${duplicateElec.invoiceNumber} • Periodo: ${duplicateElec.periodRange || duplicateElec.chargeDate} • Total: ${(duplicateElec.fullInvoiceTotal ?? duplicateElec.totalAmount).toFixed(2)} € • Estado: ${statusLabel}. No se ha duplicado en la base de datos.`,
             existingExpense: duplicateElec,
           });
-          setIsScanning(false);
           return;
         }
 
         const splitPct = supplyRules.electricity / 100;
         const tenantShare = Math.round(total * splitPct * 100) / 100;
-        const currentKwhPrice = Number(data.unitPrice) || 0;
-        const billingDays = Number(data.billingDays) || 0;
+        const currentKwhPrice = parseFlexibleAmount(data.unitPrice);
 
-        // Compare against chronologically preceding bill (before incoming periodEndDate if known)
         const prevElec = [...electricityExpenses]
-          .filter((e) => !data.periodEndDate || !e.periodEndDate || e.periodEndDate < data.periodEndDate)
+          .filter((e) => !periodEndDate || !e.periodEndDate || e.periodEndDate < periodEndDate)
           .sort((a, b) => (b.periodEndDate || b.receptionDate).localeCompare(a.periodEndDate || a.receptionDate))[0];
 
         let priceDiffPct: number | undefined;
         let prevUnitPrice: number | undefined;
-        const alerts: string[] = [];
-
-        if (data.alarm?.alerts && Array.isArray(data.alarm.alerts)) {
-          alerts.push(...data.alarm.alerts);
-        }
+        const alerts: string[] = [...incomingAlerts];
 
         if (prevElec && prevElec.unitPrice > 0 && currentKwhPrice > 0) {
           prevUnitPrice = prevElec.unitPrice;
@@ -1544,48 +1746,58 @@ export default function App() {
           }
         }
 
-        const extraCost = Number(data.extraServicesCost) || 0;
-        const extraName = extraCost > 0 ? data.extraServicesName || 'Servicio adicional' : undefined;
+        const extraCost = parseFlexibleAmount(data.extraServicesCost);
+        const extraName = extraCost > 0 ? sanitizeImportedText(String(data.extraServicesName || 'Servicio adicional'), 80) : undefined;
         if (extraCost > 0 && !alerts.some((a) => a.includes('SERVICIO EXTRA') || a.includes('COBRO NO ESENCIAL'))) {
           alerts.unshift(`🚨 COBRO NO ESENCIAL DETECTADO: Se cobran ${extraCost.toFixed(2)} € por "${extraName}".`);
         }
 
+        const tiersObj = (data.hourlyTiers && typeof data.hourlyTiers === 'object' && !Array.isArray(data.hourlyTiers))
+          ? (data.hourlyTiers as Record<string, unknown>)
+          : undefined;
+
         const newElec: ElectricityExpense = {
           id: 'e_' + Date.now(),
           utilityType: 'ELECTRICITY',
-          company: data.company || 'Comercializadora Eléctrica',
-          invoiceNumber: data.invoiceNumber || 'S/N',
-          contractNumber: data.contractNumber,
-          cups: data.cups,
-          chargeDate: data.chargeDate || new Date().toLocaleDateString('es-ES'),
-          receptionDate: data.receptionDate || new Date().toISOString().split('T')[0],
-          periodStartDate: data.periodStartDate || '',
-          periodEndDate: data.periodEndDate || '',
-          periodRange: data.periodRange || '',
+          company: sanitizeImportedText(String(data.company || 'Comercializadora Eléctrica'), 80),
+          invoiceNumber,
+          contractNumber,
+          cups: data.cups ? sanitizeImportedText(String(data.cups), 32) : undefined,
+          chargeDate,
+          receptionDate,
+          periodStartDate,
+          periodEndDate,
+          periodRange,
           billingDays,
-          costPerDay: Number(data.costPerDay) || (billingDays > 0 ? Number((total / billingDays).toFixed(3)) : 0),
+          costPerDay: parseFlexibleAmount(data.costPerDay) || (billingDays > 0 ? Number((total / billingDays).toFixed(3)) : 0),
           totalAmount: tenantShare,
           fullInvoiceTotal: total,
-          kwhConsumed: Number(data.kwhConsumed) || 0,
+          kwhConsumed: parseFlexibleAmount(data.kwhConsumed),
           unitPrice: currentKwhPrice,
           prevUnitPrice,
           priceVariationPct: priceDiffPct,
-          contractedPower: data.contractedPower || '',
-          topGas: data.topGas || 'No',
-          fixedTermCost: Number(data.fixedTermCost) || 0,
-          energyCost: Number(data.energyCost) || 0,
+          contractedPower: sanitizeImportedText(String(data.contractedPower || ''), 64),
+          topGas: sanitizeImportedText(String(data.topGas || 'No'), 16),
+          fixedTermCost: parseFlexibleAmount(data.fixedTermCost),
+          energyCost: parseFlexibleAmount(data.energyCost),
           extraServicesCost: extraCost,
           extraServicesName: extraName,
-          meterRent: Number(data.meterRent) || 0,
-          bonoSocial: Number(data.bonoSocial) || 0,
-          taxesCost: Number(data.taxesCost) || 0,
-          hourlyTiers: data.hourlyTiers,
+          meterRent: parseFlexibleAmount(data.meterRent),
+          bonoSocial: parseFlexibleAmount(data.bonoSocial),
+          taxesCost: parseFlexibleAmount(data.taxesCost),
+          hourlyTiers: tiersObj
+            ? {
+                puntaKwh: parseFlexibleAmount(tiersObj.puntaKwh),
+                llanoKwh: parseFlexibleAmount(tiersObj.llanoKwh),
+                valleKwh: parseFlexibleAmount(tiersObj.valleKwh),
+              }
+            : undefined,
           alarm: {
             hasAlarm: alerts.length > 0,
             reason: alerts[0] || '',
             alerts,
           },
-          notes: `${data.notes || 'Factura de luz revisada del PDF'} (Total: ${total.toFixed(2)}€, inquilino ${supplyRules.electricity}%)`,
+          notes: `${sanitizeImportedText(String(data.notes || 'Factura de luz importada vía Puente IA'), 180)} (Total: ${total.toFixed(2)}€, inquilino ${supplyRules.electricity}%)`,
           status: 'PENDING',
         };
 
@@ -1604,17 +1816,14 @@ export default function App() {
 
       setAiModalType(null);
       setRawAiInput('');
-      setUploadedPdfBase64(null);
-      setUploadedPdfInfo(null);
+      setPromptCopied(false);
       setScanModalFeedback(null);
-    } catch (err: any) {
+    } catch (err: unknown) {
       setScanModalFeedback({
         kind: 'error',
-        title: 'No se pudo incorporar la factura',
-        message: err?.message || 'Error al analizar el PDF.',
+        title: 'No se pudo importar el código JSON',
+        message: err instanceof Error ? err.message : 'Verifica que has pegado completo el JSON devuelto por la IA.',
       });
-    } finally {
-      setIsScanning(false);
     }
   };
 
@@ -1853,9 +2062,28 @@ export default function App() {
     setNewOtherNotes('');
   };
 
-  // Copy to clipboard helper
-  const copyToClipboard = (text: string) => {
-    navigator.clipboard.writeText(text);
+  // Copy to clipboard helper with iframe-safe fallback
+  const copyToClipboard = async (text: string) => {
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text);
+      } else {
+        throw new Error('Clipboard API unavailable');
+      }
+    } catch {
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.setAttribute('readonly', '');
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      try {
+        document.execCommand('copy');
+      } finally {
+        document.body.removeChild(textarea);
+      }
+    }
     setCopySuccessToast(true);
     setTimeout(() => setCopySuccessToast(false), 3000);
   };
@@ -2496,18 +2724,18 @@ export default function App() {
                   </p>
                 </div>
 
-                <div className="flex items-center gap-3">
+                <div className="flex items-center gap-3 flex-wrap">
                   <button
                     onClick={() => openAiScanModal('WATER')}
-                    className="px-4 py-2.5 bg-gradient-to-r from-cyan-600 to-teal-500 hover:from-cyan-500 text-white text-xs font-extrabold rounded-xl shadow-lg flex items-center gap-2"
+                    className="px-4 py-2.5 bg-gradient-to-r from-cyan-600 to-teal-500 hover:from-cyan-500 text-white text-xs font-extrabold rounded-xl shadow-lg flex items-center gap-2 whitespace-nowrap shrink-0"
                   >
-                    <Upload className="w-4 h-4 text-cyan-200" /> Subir PDF Agua
+                    <Sparkles className="w-4 h-4 text-cyan-200" /> Importar Agua (Puente IA)
                   </button>
                   <button
                     onClick={() => openAiScanModal('ELECTRICITY')}
-                    className="px-4 py-2.5 bg-gradient-to-r from-amber-600 to-orange-500 hover:from-amber-500 text-white text-xs font-extrabold rounded-xl shadow-lg flex items-center gap-2"
+                    className="px-4 py-2.5 bg-gradient-to-r from-amber-600 to-orange-500 hover:from-amber-500 text-white text-xs font-extrabold rounded-xl shadow-lg flex items-center gap-2 whitespace-nowrap shrink-0"
                   >
-                    <Upload className="w-4 h-4 text-amber-200" /> Subir PDF Luz
+                    <Sparkles className="w-4 h-4 text-amber-200" /> Importar Luz (Puente IA)
                   </button>
                 </div>
               </div>
@@ -2818,9 +3046,9 @@ export default function App() {
                   <div className="flex items-center gap-3">
                     <button
                       onClick={() => openAiScanModal('ELECTRICITY')}
-                      className="px-3.5 py-2 bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 text-slate-950 text-xs font-black rounded-xl shadow-lg flex items-center gap-2"
+                      className="px-3.5 py-2 bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 text-slate-950 text-xs font-black rounded-xl shadow-lg flex items-center gap-2 whitespace-nowrap shrink-0"
                     >
-                      <Upload className="w-3.5 h-3.5" /> + Subir Factura Luz PDF
+                      <Sparkles className="w-3.5 h-3.5" /> + Importar Luz (Puente IA)
                     </button>
                   </div>
                 </div>
@@ -3031,9 +3259,9 @@ export default function App() {
                   <div className="flex items-center gap-3">
                     <button
                       onClick={() => openAiScanModal('WATER')}
-                      className="px-3.5 py-2 bg-gradient-to-r from-cyan-500 to-teal-500 hover:from-cyan-400 text-slate-950 text-xs font-black rounded-xl shadow-lg flex items-center gap-2"
+                      className="px-3.5 py-2 bg-gradient-to-r from-cyan-500 to-teal-500 hover:from-cyan-400 text-slate-950 text-xs font-black rounded-xl shadow-lg flex items-center gap-2 whitespace-nowrap shrink-0"
                     >
-                      <Upload className="w-3.5 h-3.5" /> + Subir Factura Agua PDF
+                      <Sparkles className="w-3.5 h-3.5" /> + Importar Agua (Puente IA)
                     </button>
                   </div>
                 </div>
@@ -5196,296 +5424,276 @@ export default function App() {
         </div>
       )}
 
-      {/* MODAL: SUBIR Y AUDITAR FACTURA EN PDF (AGUA / LUZ) */}
+      {/* MODAL: PUENTE DE DIGITALIZACIÓN IA (EXTRACCIÓN EXTERNA EN GEMINI / CHATGPT / CLAUDE) */}
       {aiModalType && (
         <div
           onClick={(e) => {
             if (e.target === e.currentTarget) {
               setAiModalType(null);
               setRawAiInput('');
-              setUploadedPdfBase64(null);
-              setUploadedPdfInfo(null);
+              setPromptCopied(false);
               setScanModalFeedback(null);
             }
           }}
-          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-3 sm:p-4"
+          className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-md flex items-center justify-center p-3 sm:p-6"
         >
-          <div className="bg-slate-900 border border-white/20 rounded-3xl max-w-xl w-full max-h-[90vh] flex flex-col overflow-hidden shadow-2xl">
-            <div className="shrink-0 flex items-center justify-between gap-3 px-6 py-4 border-b border-white/10 bg-slate-900">
-              <span className="text-xs font-black uppercase tracking-wider text-slate-300">
-                Subir Factura PDF • {aiModalType === 'WATER' ? 'Agua' : 'Luz'}
-              </span>
-              <button
-                type="button"
-                onClick={() => {
-                  setAiModalType(null);
-                  setRawAiInput('');
-                  setUploadedPdfBase64(null);
-                  setUploadedPdfInfo(null);
-                  setScanModalFeedback(null);
-                }}
-                className="px-3 py-1.5 rounded-xl bg-white/10 text-slate-200 hover:text-white hover:bg-white/20 transition-colors flex items-center gap-1.5 text-xs font-bold"
-              >
-                <X className="w-4 h-4" /> Cerrar
-              </button>
-            </div>
-            <div className="flex-1 overflow-y-auto p-6 space-y-5">
-
-            <div className="flex items-center gap-3">
-              <div className={`w-12 h-12 rounded-2xl flex items-center justify-center shadow-lg ${
-                aiModalType === 'WATER' ? 'bg-gradient-to-tr from-cyan-600 to-teal-500' : 'bg-gradient-to-tr from-amber-500 to-orange-600'
-              }`}>
-                {aiModalType === 'WATER' ? <Droplet className="w-6 h-6 text-white" /> : <Zap className="w-6 h-6 text-slate-950" />}
-              </div>
-              <div>
-                <h3 className="text-lg font-black text-white">
-                  Subir Factura PDF de {aiModalType === 'WATER' ? 'Agua (EMUASA / Canal)' : 'Luz (Repsol / Iberdrola / Endesa)'}
-                </h3>
-                <p className="text-xs text-slate-300">
-                  Revisa los datos reales sin inventar nada, comprueba si ya estaba guardada y aplica el {aiModalType === 'WATER' ? supplyRules.water : supplyRules.electricity}% al inquilino.
-                </p>
-              </div>
-            </div>
-
-            {/* Duplicate or Validation Feedback Banner */}
-            {scanModalFeedback && (
-              <div
-                className={`p-4 rounded-2xl border space-y-2.5 ${
-                  scanModalFeedback.kind === 'duplicate'
-                    ? 'bg-amber-950/90 border-amber-400/60'
-                    : 'bg-red-950/90 border-red-400/60'
-                }`}
-              >
-                <div className="flex items-start gap-3">
-                  <AlertTriangle
-                    className={`w-5 h-5 shrink-0 mt-0.5 ${
-                      scanModalFeedback.kind === 'duplicate' ? 'text-amber-300' : 'text-red-300'
-                    }`}
-                  />
-                  <div className="min-w-0 flex-1">
-                    <h4
-                      className={`text-sm font-black ${
-                        scanModalFeedback.kind === 'duplicate' ? 'text-amber-200' : 'text-red-200'
-                      }`}
-                    >
-                      {scanModalFeedback.title}
-                    </h4>
-                    <p className="text-xs text-slate-200 mt-1 leading-relaxed">{scanModalFeedback.message}</p>
-                    {scanModalFeedback.kind === 'duplicate' && scanModalFeedback.existingExpense && (
-                      <div className="pt-2.5 flex flex-wrap gap-2">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const existing = scanModalFeedback.existingExpense!;
-                            setAiModalType(null);
-                            setScanModalFeedback(null);
-                            setViewingAuditExpense(existing);
-                          }}
-                          className="px-3 py-1.5 bg-amber-400 hover:bg-amber-300 text-slate-950 font-black text-xs rounded-xl flex items-center gap-1.5 transition-colors"
-                        >
-                          <Eye className="w-3.5 h-3.5" /> Ver factura ya guardada
-                        </button>
-                      </div>
-                    )}
-                  </div>
+          <div className="bg-slate-100 text-slate-900 rounded-3xl max-w-5xl w-full max-h-[92vh] flex flex-col overflow-hidden shadow-2xl border border-white/20">
+            {/* Top Bar (3-zone layout matching reference image) */}
+            <div className="shrink-0 flex flex-wrap items-center justify-between gap-4 px-5 sm:px-7 py-4 bg-white border-b border-slate-200">
+              <div className="flex items-center gap-3.5 min-w-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAiModalType(null);
+                    setRawAiInput('');
+                    setPromptCopied(false);
+                    setScanModalFeedback(null);
+                  }}
+                  aria-label="Volver"
+                  className="w-9 h-9 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 flex items-center justify-center transition-colors shrink-0"
+                >
+                  <ArrowLeft className="w-4 h-4" />
+                </button>
+                <div className="w-10 h-10 rounded-xl bg-emerald-500 text-white flex items-center justify-center shadow-sm shrink-0">
+                  <Sparkles className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <h2 className="text-base sm:text-lg font-black tracking-tight text-slate-950 uppercase leading-tight truncate">
+                    PUENTE DE DIGITALIZACIÓN IA
+                  </h2>
+                  <p className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider truncate">
+                    EXTRACCIÓN EXTERNA PARA FACTURAS DE LUZ Y AGUA · GEMINI / CHATGPT / CLAUDE
+                  </p>
                 </div>
               </div>
-            )}
 
-            <div className="space-y-4">
-              {/* Primary Zone 1: PDF Drag & Drop / File Selector */}
-              <div className="space-y-2">
-                <label className="text-xs text-slate-200 font-bold flex items-center justify-between">
-                  <span className="flex items-center gap-1.5">
-                    <FileText className="w-3.5 h-3.5 text-cyan-400" />
-                    1. Adjuntar archivo PDF de la factura:
-                  </span>
-                  <span className="text-[10px] text-slate-400 font-normal">PDF oficial • Máx 25 MB</span>
-                </label>
-
-                {uploadedPdfInfo ? (
-                  /* Loaded File Card */
-                  <div className="p-4 rounded-2xl bg-slate-950 border border-emerald-500/50 flex items-center justify-between shadow-lg">
-                    <div className="flex items-center gap-3 min-w-0">
-                      <div className="w-10 h-10 rounded-xl bg-red-500/20 border border-red-500/40 flex items-center justify-center text-red-400 font-black text-xs shrink-0 font-mono">
-                        PDF
-                      </div>
-                      <div className="min-w-0">
-                        <div className="text-xs font-bold text-white truncate max-w-xs md:max-w-md">
-                          {uploadedPdfInfo.name}
-                        </div>
-                        <div className="text-[11px] text-slate-400 flex items-center gap-2 mt-0.5">
-                          <span>{(uploadedPdfInfo.size / 1024).toFixed(1)} KB</span>
-                          <span>•</span>
-                          <span className="text-emerald-400 font-bold flex items-center gap-1">
-                            <CheckCircle className="w-3 h-3" /> Listo para revisar y guardar
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setUploadedPdfBase64(null);
-                        setUploadedPdfInfo(null);
-                        setScanModalFeedback(null);
-                      }}
-                      className="p-2 text-slate-400 hover:text-red-400 hover:bg-white/5 rounded-xl transition-colors shrink-0 ml-2"
-                      title="Quitar archivo"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  </div>
-                ) : (
-                  /* Dropzone */
-                  <div
-                    onDragOver={(e) => {
-                      e.preventDefault();
-                      setIsDraggingPdf(true);
+              <div className="flex items-center gap-3 shrink-0">
+                <div className="flex items-center gap-1 p-1 bg-slate-100 border border-slate-200 rounded-2xl">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAiModalType('ELECTRICITY');
+                      setPromptCopied(false);
+                      setScanModalFeedback(null);
                     }}
-                    onDragLeave={() => setIsDraggingPdf(false)}
-                    onDrop={(e) => {
-                      e.preventDefault();
-                      setIsDraggingPdf(false);
-                      const file = e.dataTransfer.files?.[0];
-                      if (file) handleFileSelect(file);
-                    }}
-                    className={`relative border-2 border-dashed rounded-2xl p-6 text-center transition-all cursor-pointer ${
-                      isDraggingPdf
-                        ? 'border-cyan-400 bg-cyan-950/40 shadow-lg shadow-cyan-500/20'
-                        : 'border-white/20 bg-slate-950/60 hover:border-cyan-500/50 hover:bg-slate-950/90'
+                    className={`px-3.5 py-2 text-xs font-extrabold rounded-xl transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+                      aiModalType === 'ELECTRICITY'
+                        ? 'bg-slate-950 text-white shadow-sm'
+                        : 'text-slate-600 hover:text-slate-950'
                     }`}
                   >
-                    <input
-                      type="file"
-                      accept=".pdf,application/pdf,image/png,image/jpeg,image/webp"
-                      onChange={(e) => {
-                        const file = e.target.files?.[0];
-                        if (file) handleFileSelect(file);
-                      }}
-                      className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
-                    />
-                    <div className="flex flex-col items-center justify-center space-y-2 pointer-events-none">
-                      <div className="w-12 h-12 rounded-2xl bg-cyan-500/10 border border-cyan-500/30 flex items-center justify-center text-cyan-400">
-                        <Upload className="w-6 h-6" />
-                      </div>
-                      <div>
-                        <p className="text-xs font-bold text-white">
-                          Arrastra aquí tu factura en <span className="text-cyan-400 font-black">PDF</span> o pulsa para examinar
-                        </p>
-                        <p className="text-[11px] text-slate-400 mt-1">
-                          Si la factura ya está en la base de datos te avisará sin duplicarla
-                        </p>
-                      </div>
-                    </div>
-                  </div>
-                )}
+                    <Zap className="w-3.5 h-3.5 text-amber-400" /> Factura de Luz
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAiModalType('WATER');
+                      setPromptCopied(false);
+                      setScanModalFeedback(null);
+                    }}
+                    className={`px-3.5 py-2 text-xs font-extrabold rounded-xl transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+                      aiModalType === 'WATER'
+                        ? 'bg-slate-950 text-white shadow-sm'
+                        : 'text-slate-600 hover:text-slate-950'
+                    }`}
+                  >
+                    <Droplet className="w-3.5 h-3.5 text-cyan-400" /> Factura de Agua
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAiModalType(null);
+                    setRawAiInput('');
+                    setPromptCopied(false);
+                    setScanModalFeedback(null);
+                  }}
+                  className="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  <X className="w-4 h-4" /> Cerrar
+                </button>
               </div>
-
-              {/* Action Button */}
-              <button
-                type="button"
-                disabled={isScanning || (!uploadedPdfBase64 && !rawAiInput.trim())}
-                onClick={() => handleScanBill(aiModalType)}
-                className="w-full py-3.5 bg-gradient-to-r from-cyan-500 to-indigo-600 hover:from-cyan-400 hover:to-indigo-500 text-slate-950 font-black text-sm rounded-2xl shadow-xl transition-all flex items-center justify-center gap-2 disabled:opacity-40 disabled:cursor-not-allowed"
-              >
-                {isScanning ? (
-                  <>
-                    <RefreshCw className="w-4 h-4 animate-spin text-slate-950" />
-                    <span>Revisando PDF y Comprobando Duplicados...</span>
-                  </>
-                ) : (
-                  <>
-                    <FileCheck className="w-4 h-4 text-slate-950" />
-                    <span>REVISAR PDF Y ADJUNTAR A BASE DE DATOS</span>
-                  </>
-                )}
-              </button>
-
-              {/* Secondary: Quick Test with Uploaded Reference PDFs */}
-              <div className="bg-slate-950/60 p-3.5 rounded-2xl border border-white/10 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider flex items-center gap-1.5">
-                    <Sparkles className="w-3 h-3 text-cyan-400" /> Probar con tus PDFs reales adjuntos:
-                  </span>
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  {aiModalType === 'ELECTRICITY' ? (
-                    <>
-                      <button
-                        type="button"
-                        disabled={isScanning}
-                        onClick={() => handleLoadSamplePdf('ELECTRICITY', 'new')}
-                        className="px-3 py-2 bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 border border-amber-500/30 rounded-xl text-[11px] font-bold transition-all text-left flex items-center gap-2"
-                      >
-                        <Zap className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                        <div className="min-w-0">
-                          <span className="block font-black text-white truncate">Repsol Ago-Sep (132,16 €)</span>
-                          <span className="text-[10px] text-amber-300/80 block truncate">Factura nº 61091747645</span>
-                        </div>
-                      </button>
-                      <button
-                        type="button"
-                        disabled={isScanning}
-                        onClick={() => handleLoadSamplePdf('ELECTRICITY', 'archived')}
-                        className="px-3 py-2 bg-white/5 hover:bg-white/10 text-slate-300 border border-white/15 rounded-xl text-[11px] font-bold transition-all text-left flex items-center gap-2"
-                      >
-                        <Zap className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                        <div className="min-w-0">
-                          <span className="block font-bold text-white truncate">Repsol Sep-Oct (103,33 €)</span>
-                          <span className="text-[10px] text-slate-400 block truncate">Prueba detección duplicado</span>
-                        </div>
-                      </button>
-                    </>
-                  ) : (
-                    <>
-                      <button
-                        type="button"
-                        disabled={isScanning}
-                        onClick={() => handleLoadSamplePdf('WATER', 'new')}
-                        className="px-3 py-2 bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 border border-cyan-500/30 rounded-xl text-[11px] font-bold transition-all text-left flex items-center gap-2"
-                      >
-                        <Droplet className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-                        <div className="min-w-0">
-                          <span className="block font-black text-white truncate">EMUASA 2026/06 (91,37 €)</span>
-                          <span className="text-[10px] text-cyan-300/80 block truncate">21 m³ • Fact 06102026A101053337</span>
-                        </div>
-                      </button>
-                      <button
-                        type="button"
-                        disabled={isScanning}
-                        onClick={() => handleLoadSamplePdf('WATER', 'archived')}
-                        className="px-3 py-2 bg-white/5 hover:bg-white/10 text-slate-300 border border-white/15 rounded-xl text-[11px] font-bold transition-all text-left flex items-center gap-2"
-                      >
-                        <Droplet className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                        <div className="min-w-0">
-                          <span className="block font-bold text-white truncate">EMUASA 2026/05 (83,57 €)</span>
-                          <span className="text-[10px] text-slate-400 block truncate">Prueba detección duplicado</span>
-                        </div>
-                      </button>
-                    </>
-                  )}
-                </div>
-              </div>
-
-              {/* Optional Manual Textarea */}
-              <details className="text-xs text-slate-400 group">
-                <summary className="cursor-pointer font-bold hover:text-white transition-colors py-1 flex items-center gap-1.5 select-none">
-                  <ChevronRight className="w-3.5 h-3.5 transition-transform group-open:rotate-90 text-cyan-400" />
-                  <span>Pegar texto manualmente (opcional si no tienes el PDF)</span>
-                </summary>
-                <div className="mt-2">
-                  <textarea
-                    rows={3}
-                    placeholder="Pega aquí el texto extraído de la factura..."
-                    value={rawAiInput}
-                    onChange={(e) => setRawAiInput(e.target.value)}
-                    className="w-full bg-slate-950 border border-white/15 rounded-2xl p-3 text-xs text-white focus:outline-none focus:border-cyan-500 font-mono"
-                  />
-                </div>
-              </details>
             </div>
+
+            {/* Two-Column Workspace (Paso 1 Dark Card + Paso 2 White Card) */}
+            <div className="flex-1 overflow-y-auto p-5 sm:p-7">
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-stretch">
+                {/* PASO 1: COPIAR PROMPT MAESTRO */}
+                <div className="bg-[#070c17] text-white rounded-3xl p-6 sm:p-8 flex flex-col justify-between gap-6 shadow-xl border border-slate-800">
+                  <div className="space-y-5">
+                    <span className="inline-block px-3 py-1 rounded-full bg-emerald-400 text-slate-950 text-[11px] font-black uppercase tracking-wider">
+                      PASO 1
+                    </span>
+
+                    <div className="space-y-1">
+                      <h3 className="text-2xl sm:text-3xl font-black tracking-tight leading-[1.08] uppercase text-white">
+                        COPIA EL
+                        <span className="block text-emerald-400">
+                          {aiModalType === 'ELECTRICITY' ? 'PROMPT MAESTRO DE LUZ' : 'PROMPT MAESTRO DE AGUA'}
+                        </span>
+                      </h3>
+                    </div>
+
+                    <div className="bg-white/[0.04] border border-white/10 rounded-2xl p-4 space-y-2">
+                      <div className="flex items-center gap-2 text-xs font-extrabold uppercase tracking-wider text-emerald-400">
+                        {aiModalType === 'ELECTRICITY' ? (
+                          <Zap className="w-4 h-4 text-amber-400 shrink-0" />
+                        ) : (
+                          <Droplet className="w-4 h-4 text-cyan-400 shrink-0" />
+                        )}
+                        <span>
+                          {aiModalType === 'ELECTRICITY'
+                            ? 'AUDITORÍA ELÉCTRICA (REPSOL, IBERDROLA, ENDESA...)'
+                            : 'AUDITORÍA DE AGUA (EMUASA, CANAL, AQUALIA...)'}
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-300 leading-relaxed">
+                        {aiModalType === 'ELECTRICITY'
+                          ? 'Estructura automáticamente nº de factura, periodo, consumo en kWh y tramos Punta/Llano/Valle, precio exacto €/kWh, término fijo, servicios extra no esenciales, impuestos y total.'
+                          : 'Estructura automáticamente nº de factura, periodo, consumo en m³, cuota de servicio, tramos de consumo, alcantarillado, tasa de basura, canon de saneamiento, IVA y total a pagar.'}
+                      </p>
+                    </div>
+
+                    <p className="text-sm text-slate-300 leading-relaxed">
+                      Copia este prompt, pégalo en <strong className="text-white">Gemini, ChatGPT o Claude</strong> junto con el PDF o captura de la factura que quieres registrar y vuelve aquí con el código JSON.
+                    </p>
+
+                    <details className="group text-xs">
+                      <summary className="cursor-pointer text-slate-400 hover:text-emerald-300 font-semibold flex items-center gap-1.5 select-none">
+                        <ChevronRight className="w-3.5 h-3.5 transition-transform group-open:rotate-90 text-emerald-400" />
+                        <span>Ver o copiar manualmente el Prompt Maestro</span>
+                      </summary>
+                      <pre className="mt-2.5 max-h-48 overflow-y-auto rounded-2xl bg-black/50 border border-white/10 p-3.5 text-[11px] text-slate-300 font-mono whitespace-pre-wrap leading-relaxed select-all">
+                        {getExternalMasterPrompt(aiModalType)}
+                      </pre>
+                    </details>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const prompt = getExternalMasterPrompt(aiModalType);
+                      copyToClipboard(prompt);
+                      setPromptCopied(true);
+                      setTimeout(() => setPromptCopied(false), 3000);
+                    }}
+                    className={`w-full py-3.5 px-5 rounded-2xl font-black text-xs uppercase tracking-wider transition-all flex items-center justify-center gap-2 shadow-lg cursor-pointer ${
+                      promptCopied
+                        ? 'bg-emerald-400 text-slate-950'
+                        : 'bg-white hover:bg-emerald-50 text-slate-950'
+                    }`}
+                  >
+                    {promptCopied ? (
+                      <>
+                        <Check className="w-4 h-4" /> PROMPT COPIADO — PÉGALO EN TU IA
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-4 h-4" /> COPIAR PROMPT MAESTRO DE {aiModalType === 'ELECTRICITY' ? 'LUZ' : 'AGUA'}
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                {/* PASO 2: IMPORTAR RESULTADO JSON */}
+                <div className="bg-white text-slate-900 rounded-3xl p-6 sm:p-8 flex flex-col justify-between gap-5 shadow-xl border border-slate-200">
+                  <div className="space-y-4 flex-1 flex flex-col">
+                    <div>
+                      <span className="inline-block px-3 py-1 rounded-full bg-slate-950 text-white text-[11px] font-black uppercase tracking-wider">
+                        PASO 2
+                      </span>
+                    </div>
+
+                    <div className="space-y-1">
+                      <h3 className="text-2xl sm:text-3xl font-black tracking-tight leading-[1.08] uppercase text-slate-950">
+                        IMPORTA EL
+                        <span className="block text-emerald-600">RESULTADO JSON</span>
+                      </h3>
+                    </div>
+
+                    <p className="text-sm text-slate-600 leading-relaxed">
+                      Pega el código generado por la IA externa. El sistema limpiará marcas markdown y citas, detectará duplicados, aplicará el <strong className="text-slate-900">{aiModalType === 'WATER' ? supplyRules.water : supplyRules.electricity}% del inquilino</strong> y guardará la factura.
+                    </p>
+
+                    {/* Feedback Banner (Duplicate / Mismatch / Validation Error) */}
+                    {scanModalFeedback && (
+                      <div
+                        className={`p-4 rounded-2xl border space-y-2 ${
+                          scanModalFeedback.kind === 'duplicate' || scanModalFeedback.kind === 'mismatch'
+                            ? 'bg-amber-50 border-amber-300 text-amber-950'
+                            : 'bg-red-50 border-red-300 text-red-950'
+                        }`}
+                      >
+                        <div className="flex items-start gap-2.5">
+                          <AlertTriangle
+                            className={`w-5 h-5 shrink-0 mt-0.5 ${
+                              scanModalFeedback.kind === 'error' ? 'text-red-600' : 'text-amber-600'
+                            }`}
+                          />
+                          <div className="min-w-0 flex-1 space-y-1.5">
+                            <h4 className="text-xs font-black uppercase tracking-wide">{scanModalFeedback.title}</h4>
+                            <p className="text-xs leading-relaxed opacity-90">{scanModalFeedback.message}</p>
+
+                            {scanModalFeedback.kind === 'duplicate' && scanModalFeedback.existingExpense && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const existing = scanModalFeedback.existingExpense!;
+                                  setAiModalType(null);
+                                  setScanModalFeedback(null);
+                                  setViewingAuditExpense(existing);
+                                }}
+                                className="mt-1 px-3 py-1.5 bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs rounded-xl inline-flex items-center gap-1.5 transition-colors"
+                              >
+                                <Eye className="w-3.5 h-3.5" /> Ver factura ya guardada
+                              </button>
+                            )}
+
+                            {scanModalFeedback.kind === 'mismatch' && scanModalFeedback.detectedType && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const nextType = scanModalFeedback.detectedType!;
+                                  setAiModalType(nextType);
+                                  handleImportExternalBillJson(nextType);
+                                }}
+                                className="mt-1 px-3 py-1.5 bg-slate-950 hover:bg-slate-800 text-white font-black text-xs rounded-xl inline-flex items-center gap-1.5 transition-colors"
+                              >
+                                <RefreshCw className="w-3.5 h-3.5" /> Cambiar a {scanModalFeedback.detectedType === 'WATER' ? 'Factura de Agua' : 'Factura de Luz'} e importar
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    <textarea
+                      value={rawAiInput}
+                      onChange={(e) => {
+                        setRawAiInput(e.target.value);
+                        if (scanModalFeedback) setScanModalFeedback(null);
+                      }}
+                      placeholder="Pega el código JSON aquí..."
+                      className="flex-1 min-h-[220px] w-full rounded-2xl border border-slate-200 bg-slate-50 focus:bg-white focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 p-4 font-mono text-xs text-slate-900 placeholder:text-slate-400 resize-none outline-none transition-all tabular-nums"
+                    />
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={!rawAiInput.trim()}
+                    onClick={() => handleImportExternalBillJson()}
+                    className={`w-full py-3.5 px-5 rounded-2xl font-black text-xs uppercase tracking-wider transition-all flex items-center justify-center gap-2 ${
+                      rawAiInput.trim()
+                        ? 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-lg shadow-emerald-600/20 cursor-pointer'
+                        : 'bg-slate-200 text-slate-400 cursor-not-allowed'
+                    }`}
+                  >
+                    <FileCheck className="w-4 h-4" />
+                    <span>PROCESAR E IMPORTAR FACTURA DE {aiModalType === 'ELECTRICITY' ? 'LUZ' : 'AGUA'}</span>
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -5663,7 +5871,7 @@ export default function App() {
                 }}
                 className="w-full sm:w-auto py-3 px-4 bg-white/10 hover:bg-white/20 text-white font-bold text-xs rounded-xl border border-white/15 transition-all flex items-center justify-center gap-2"
               >
-                <Upload className="w-4 h-4" /> Subir otro PDF
+                <Sparkles className="w-4 h-4" /> Importar otra factura
               </button>
               <button
                 onClick={() => {
